@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { handle } from '../lib/app.js';
 
-process.env.APP_PASSWORD ||= 'dev';
 const PORT = Number(process.env.PORT || 3000);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.json': 'application/json', '.js': 'text/javascript' };
 
@@ -26,4 +25,4 @@ http.createServer(async (req, res) => {
   if (!f.startsWith('public') || !fs.existsSync(f)) { res.writeHead(404); res.end('not found'); return; }
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream' });
   fs.createReadStream(f).pipe(res);
-}).listen(PORT, () => console.log(`http://localhost:${PORT}  (parol: ${process.env.APP_PASSWORD})`));
+}).listen(PORT, () => console.log(`http://localhost:${PORT}`));

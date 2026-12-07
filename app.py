@@ -19,8 +19,6 @@ DATA = os.path.join(BASE, "data")
 STATIC = os.path.join(BASE, "static")
 DB_PATH = os.path.join(DATA, "english.db")
 HOST, PORT = "127.0.0.1", int(os.environ.get("PORT", "8765"))
-# Kitoblar papkasi (D:\English language) — app papkasining ota papkasi
-BOOKS_ROOT = os.path.dirname(BASE)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS weeks(
@@ -43,6 +41,8 @@ CREATE TABLE IF NOT EXISTS mistakes(
   id TEXT PRIMARY KEY, wrong TEXT NOT NULL, "right" TEXT NOT NULL, why TEXT, date TEXT);
 CREATE TABLE IF NOT EXISTS writings(
   id TEXT PRIMARY KEY, date TEXT, text TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS workbook(
+  id TEXT PRIMARY KEY, book TEXT, unit INTEGER, kind TEXT, title TEXT, pos TEXT, uz TEXT, body TEXT, updated TEXT);
 CREATE TABLE IF NOT EXISTS tests(
   id TEXT PRIMARY KEY, date TEXT, name TEXT, result TEXT, detail TEXT);
 """
@@ -52,32 +52,12 @@ COLLECTIONS = {
     "notes": ("notes", ["id", "cat", "title", "body", "ord", "date"]),
     "words": ("words", ["id", "w", "uz", "ex", "added", "box", "due", "seen"]),
     "writings": ("writings", ["id", "date", "text", "updated"]),
+    "workbook": ("workbook", ["id", "book", "unit", "kind", "title", "pos", "uz", "body", "updated"]),
     "mistakes": ("mistakes", ["id", "wrong", "right", "why", "date"]),
     "tests": ("tests", ["id", "date", "name", "result", "detail"]),
 }
 
 _lock = threading.Lock()
-
-
-# ---------- kirish: bitta parol (data/password.txt yoki APP_PASSWORD) ----------
-import hashlib, hmac
-
-
-def get_password():
-    pw = os.environ.get("APP_PASSWORD", "").strip()
-    if pw:
-        return pw
-    path = os.path.join(DATA, "password.txt")
-    if not os.path.exists(path):
-        os.makedirs(DATA, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write("ielts7")
-    with open(path, encoding="utf-8") as f:
-        return f.read().strip() or "ielts7"
-
-
-def token_for(pw):
-    return hmac.new(pw.encode(), b"ielts7-kundaligi-v1", hashlib.sha256).hexdigest()
 
 
 def connect():
@@ -121,10 +101,14 @@ def init_db():
         for i, t in enumerate(d["tasks"]):
             con.execute(
                 """INSERT INTO tasks(id,date,ord,cat,minutes,book,title,detail,words,extra) VALUES(?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(id) DO UPDATE SET ord=excluded.ord,cat=excluded.cat,minutes=excluded.minutes,
+                   ON CONFLICT(id) DO UPDATE SET date=excluded.date,ord=excluded.ord,cat=excluded.cat,minutes=excluded.minutes,
                    book=excluded.book,title=excluded.title,detail=excluded.detail,words=excluded.words,extra=excluded.extra""",
                 (t["id"], d["date"], i, t["c"], t["m"], t["b"], t["t"], t["d"], json.dumps(t.get("w")) if t.get("w") else None,
                  json.dumps(t.get("x"), ensure_ascii=False) if t.get("x") else None))
+    # Rejadan chiqarilgan eski hafta, kun va vazifalar bazadan o'chiriladi (notes, so'zlar va sanalarga tegilmaydi)
+    task_ids = [t["id"] for d in plan["days"] for t in d["tasks"]]
+    for table, col, keep in (("tasks", "id", task_ids), ("days", "date", [d["date"] for d in plan["days"]]), ("weeks", "w", [w["w"] for w in plan["weeks"]])):
+        con.execute(f"DELETE FROM {table} WHERE {col} NOT IN ({','.join('?' * len(keep))})", keep)
     # Boshlang'ich notes/so'zlar/xatolar/testlar: faqat yo'q bo'lsa qo'shiladi (siz o'chirganlar qaytmaydi)
     seed_path = os.path.join(DATA, "seed.json")
     con.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
@@ -139,8 +123,18 @@ def init_db():
             ver = str(seed.get("_notes_v", 1)) if name == "notes" else None
             force = name == "notes" and "notes_v" not in done_seed or (name == "notes" and
                     (con.execute("SELECT v FROM meta WHERE k='notes_v'").fetchone() or [None])[0] != ver)
+            if name == "notes" and force:
+                # Tayyor notelardan olib tashlanganlari bazadan ham o'chadi (o'zingiz qo'shganlar qoladi)
+                keep = {f"seed:notes:{r['id']}" for r in rows}
+                for k in [k for k in done_seed if k.startswith("seed:notes:") and k not in keep]:
+                    con.execute("DELETE FROM notes WHERE id=?", (k.split(":", 2)[2],))
+                    con.execute("DELETE FROM meta WHERE k=?", (k,))
             for r in rows:
                 key = f"seed:{name}:{r['id']}"
+                if name == "workbook":
+                    # Tayyor yozuv boyitilsa, faqat siz tahrirlamaganlari yangilanadi (tayyor yozuv belgisi: updated)
+                    con.execute("UPDATE workbook SET pos=?,uz=?,body=?,updated=? WHERE id=? AND updated<>? AND (updated LIKE 'seed:%' OR updated LIKE '2026-12-01T00:__:__')",
+                                (r["pos"], r["uz"], r["body"], r["updated"], r["id"], r["updated"]))
                 if key in done_seed and not force:
                     continue
                 vals = [r.get(c) for c in cols]
@@ -195,13 +189,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def authed(self):
-        got = (self.headers.get("Authorization") or "").replace("Bearer ", "", 1).strip()
-        return hmac.compare_digest(got, token_for(get_password()))
+    # Parol yo'q, shuning uchun brauzerda ochilgan boshqa saytlar bu serverga so'rov yubora olmasligi kerak:
+    # manzil faqat lokal bo'lsin, yozish so'rovi esa JSON bo'lsin (begona sayt buni yubora olmaydi).
+    def local_request(self):
+        if (self.headers.get("Host") or "").rsplit(":", 1)[0] not in ("127.0.0.1", "localhost"):
+            return False
+        return self.command != "POST" or (self.headers.get("Content-Type") or "").startswith("application/json")
 
     # ---------- routes ----------
     def do_GET(self):
         p = urlparse(self.path).path
+        if p.startswith("/api/") and not self.local_request():
+            return self.send_json({"error": "forbidden"}, 403)
         if p == "/" or p == "/index.html":
             return self.send_file("index.html")
         if p == "/api/plan":
@@ -219,8 +218,6 @@ class Handler(BaseHTTPRequestHandler):
                              "goals": json.loads(d["goals"]) if d["goals"] else [], "tasks": tasks.get(d["date"], [])})
             con.close()
             return self.send_json({"days": days, "weeks": weeks})
-        if p.startswith("/api/") and not self.authed():
-            return self.send_json({"error": "unauthorized"}, 401)
         if p == "/api/version":
             return self.send_json({"version": 4})
         if p == "/api/state":
@@ -250,31 +247,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urlparse(self.path).path
+        if not self.local_request():
+            return self.send_json({"error": "forbidden"}, 403)
         try:
             body = self.read_json()
         except Exception:
             return self.send_json({"error": "bad json"}, 400)
-        if p == "/api/login":
-            if not hmac.compare_digest(str(body.get("password", "")), get_password()):
-                return self.send_json({"error": "wrong password"}, 401)
-            return self.send_json({"token": token_for(get_password())})
-        if p.startswith("/api/") and not self.authed():
-            return self.send_json({"error": "unauthorized"}, 401)
-        if p == "/api/open":
-            # Kitobni kompyuterdagi dastur bilan ochish (faqat kitoblar papkasi ichida)
-            full = os.path.realpath(os.path.join(BOOKS_ROOT, str(body.get("path", "")).replace("\\", os.sep)))
-            root = os.path.realpath(BOOKS_ROOT)
-            if os.path.commonpath([full, root]) != root or not os.path.exists(full):
-                return self.send_json({"error": "not found"}, 404)
-            try:
-                if hasattr(os, "startfile"):
-                    os.startfile(full)
-                else:
-                    import subprocess
-                    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", full])
-            except Exception as e:
-                return self.send_json({"error": str(e)}, 500)
-            return self.send_json({"ok": True})
         with _lock:
             con = connect()
             try:
@@ -310,10 +288,10 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"ok": True})
 
     def do_DELETE(self):
-        if not self.authed():
-            return self.send_json({"error": "unauthorized"}, 401)
+        if not self.local_request():
+            return self.send_json({"error": "forbidden"}, 403)
         parts = urlparse(self.path).path.strip("/").split("/")
-        if len(parts) == 3 and parts[0] == "api" and parts[1] in COLLECTIONS:
+        if len(parts) == 3 and parts[0] == "api" and parts[1] in COLLECTIONS and parts[1] != "workbook":
             table, _ = COLLECTIONS[parts[1]]
             with _lock:
                 con = connect()
@@ -329,6 +307,8 @@ class Server(ThreadingHTTPServer):
     # eski oyna ochiq qolsa, so'rovlar eski versiyaga ketadi. Shuning uchun o'chiramiz.
     # Linux/macOS'da TIME_WAIT dan keyin tez qayta ishga tushirish uchun SO_REUSEADDR kerak.
     allow_reuse_address = os.name != "nt"
+    # Sahifa ochilishda bir vaqtda 6 ta so'rov yuboradi; standart navbat (5) yetmay, ba'zilari rad etilardi.
+    request_queue_size = 64
 
     def server_bind(self):
         if os.name == "nt":
@@ -353,7 +333,6 @@ def main():
     port = srv.server_address[1]
     url = f"http://{HOST}:{port}"
     print(f"English roadmap ishlayapti: {url}")
-    print("Kirish paroli: data/password.txt faylida (birinchi marta: ielts7). Login maydoni ixtiyoriy.")
     print("To'xtatish uchun: Ctrl+C")
     if "--no-browser" not in sys.argv:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
