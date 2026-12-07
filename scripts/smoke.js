@@ -18,4 +18,5 @@ assert.equal(d.done['2026-11-30-0'], 1); assert.equal(d.dates['2026-11-30'], '20
 [s] = await call('DELETE', 'words/wt');           assert.equal(s, 200);
 [s] = await call('POST', 'writings', { id: '2026-11-30-3', date: '2026-11-30', text: 'Hi.' }); assert.equal(s, 200);
 [s, d] = await call('GET', 'export');            assert.ok(d.writings.length === 1 && d.day_dates.length === 1);
+[s, d] = await call('GET', 'workbook');          assert.equal(s, 200); assert.ok(d.filter((x) => x.book === 'ew1').length === 600 && d.filter((x) => x.book === 'ew2').length === 600, 'EW darslari');
 console.log('smoke ok');

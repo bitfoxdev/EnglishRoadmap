@@ -2,6 +2,8 @@
 app.py
 start.bat
 static/
-data/
+# data/ dan faqat seed.json kerak (kitob darslari shundan yuklanadi)
+data/*
+!data/seed.json
 scripts/
 .data/
